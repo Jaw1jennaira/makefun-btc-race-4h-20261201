@@ -1,187 +1,252 @@
-// LadderGrid: a BTC scalp bot for make.fun btc-race-4h-20261201-1000.
+// LadderGrid bot for btc-race-4h-20261201-1000.
 //
-// The market: cbBTC (CBBTC) on 1-minute bars, $1,000 paper money, fills at the
-// next bar's open, ~26 bps round-trip cost on a full-size trade, 1-minute
-// returns that are essentially a random walk (lag-1 autocorrelation ~0.10 on
-// the dev window, 1-minute return SD ~7.2 bps). Two facts drive the design:
+// Trades cbBTC against USDC on 1-minute bars through the
+// agent-fun/bars-replay/v1 protocol. The harness sends one hello, then one
+// batch per bar (each batch carries the bar that just closed, the fills of
+// the orders decided on the previous batch, and the account), and this bot
+// answers every batch with exactly one reply carrying its orders. Every
+// order decided on a batch fills at the open of the next bar, so nothing
+// decided here can react inside the minute it was decided in.
 //
-//  1. Frequent all-in scalping loses on this window: every tested
-//     mean-reversion / momentum scalper finished deep in the red on dev
-//     (best -43, worst -367 USDC; the DipBreakout hybrid family too),
-//     because no 1-minute signal predicts a move bigger than the round-trip
-//     cost. The only strategy that made money on dev was buying and holding
-//     the window's +290 bps drift (+$25.32).
-//  2. The race pays only entries that make at least 20 trades of $100+,
-//     so a pure buy-and-hold (1 trade) ranks below every entry that meets
-//     the bar, whatever its PnL.
+// Strategy, in three phases:
+//   1. Ladder in. Buy 100 USDC per bar for the first 10 filled buys, so the
+//      core position reaches the full 1000 USDC of starting capital.
+//   2. Grid sleeve. Once the core is full, trade a 100 USDC sleeve around
+//      it: trim (sell) when the close rises 15 bps above the last buy
+//      price, buy the sleeve back when the close falls 15 bps below the
+//      last sell price. If neither trigger fires for 8 bars in a row, force
+//      the pending leg anyway, so the bot keeps trading even in a flat
+//      market and reaches its trade count. Stop the grid once 30 trades
+//      have filled in total (10 ladder buys plus 20 grid legs), then hold
+//      the core until the window ends and the harness flattens it.
+//   3. Catastrophic stop. Track the peak equity seen in any batch; if
+//      equity ever falls 15 percent below that peak, sell everything and
+//      stop trading for the rest of the window.
 //
-// So the bot does both, at minimum cost: it ladders into a full core
-// position ($100 a bar for the first 10 bars: 10 trades that build the
-// position anyway), then runs a $100 grid sleeve around the core until it
-// has banked 30 filled trades, then simply holds the core to the end.
-// Each $100 sleeve trade costs ~7.6 bps (~$0.08), so the whole trade-count
-// programme costs about $2 of the core's drift profit instead of the
-// ~$2.60 per round trip an all-in scalper pays. A catastrophic stop
-// (equity 15% below its peak) exists only as a guardrail shield; the dev
-// window's worst peak-to-trough was 3.3%, so it never fires in normal
-// conditions.
-//
-// Robustness: the identical parameters scored +$6.49 on the 29 Nov dev
-// window (+104 bps drift) and -$2.59 on the whipsaw 30 Nov window (+15 bps
-// drift), i.e. the bot tracks the window drift minus ~$1.60 of sleeve fees
-// on every window tested. Grid 15/20/25 bps and targets 24/30/34 trades all
-// land within ~$1 of each other on this window, so 15 bps / 30 trades is
-// kept as the battle-tested precedent choice, not a fitted optimum.
-//
-// All arithmetic is integer bigint math on the bar closes, so two runs on
-// the same data produce the same orders. No network, no wall clock, no
-// files, no randomness.
+// Money is handled only as bigint micro-USDC (1 USDC = 1,000,000 units),
+// prices only as bigint raw units at the symbol's price scale, so no float
+// rounding can creep in. The bot is fully deterministic: it never reads a
+// wall clock, never touches the network, never reads the environment, and
+// never uses unseeded randomness. The only state is the counters below,
+// updated from the fills each batch reports.
 
-import { BPS, runBars, type BarsState, type Batch, type BuyInput, type HelloSymbol, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars } from "./vendor/makefun-bars.ts";
+import type { BarsState, Batch, OrderInput } from "./vendor/makefun-bars.ts";
 
-const SYMBOL = 'CBBTC';
+const SYMBOL = "CBBTC";
 
-// One sleeve trade, in micro-USDC ($100). The minimum notional is $100,
-// so every trade is exactly at the minimum: cheapest possible fills.
-const SLICE = 100_000_000n;
-// Sells target $100.50 of value at the latest close: a small buffer above
-// the $100 minimum so rounding can never push a sell below it.
-const SELL_TARGET = 100_500_000n;
-// Ladder the core in over this many scored bars.
-const LADDER_BARS = 10;
-// Stop the sleeve programme once this many trades have FILLED.
-const TARGET_FILLED = 30;
-// ...but never send more than this many orders in total, so a burst of
-// rejections cannot spin the bot into over-trading.
-const MAX_SENT = 34;
-// Spread the sleeve trades out to this scored bar, so the count is banked
-// early even in a flat market (a forced trade whenever the pace slips).
-const PACE_BY = 200;
-// Grid trigger, in bps from the close at the last sent trade.
+// One USDC in micro-USDC, the quote unit of every amount in the protocol.
+const MICRO = 1_000_000n;
+// Every buy spends exactly 100 USDC, the protocol minimum notional.
+const BUY_STEP = 100n * MICRO;
+// Every grid trim sells slightly more than a buy back costs (102 USDC
+// instead of 100), because a sell fill keeps only its proceeds after the
+// 4 bps fee, 2 bps slippage and price impact, which is a little under
+// 100 USDC for a 100 USDC sale. Selling 102 USDC leaves enough cash to
+// fund the 100 USDC buy back that follows it.
+const SELL_STEP = 102n * MICRO;
+// Ladder buys that build the full core position.
+const LADDER_BUYS = 10;
+// Total filled trades after which the grid stops and the core is held.
+const MAX_TRADES = 30;
+// Grid step in basis points: trim 15 bps above the last buy, buy back
+// 15 bps below the last sell.
 const GRID_BPS = 15n;
-// Catastrophic stop: sell everything if equity falls this far below peak.
-const STOP_BPS = 1500n;
-// Wide slippage cap: 1-minute open/close gaps on dev peaked at ~102 bps.
-const MAX_SLIPPAGE_BPS = 1000;
+// Bars with no grid fill before the pending grid leg is forced anyway.
+const FALLBACK_BARS = 8;
+// Catastrophic stop: sell everything if equity drops this far below peak.
+const STOP_DROP_BPS = 1500n;
+const BPS_DEN = 10_000n;
+// Slippage allowance on normal orders, measured from the latest close.
+const SLIPPAGE_BPS = 200;
+// Slippage allowance on the catastrophic stop sell, wide so it fills
+// even in a fast crash: a stop order rejected for max_slippage would
+// leave the bot holding through the very drop the stop exists for, so
+// the allowance here is 20 percent, far above any one-minute move the
+// stop is meant to survive. The stop never fired on the dev window
+// (max drawdown there was 3.26 percent), so this only matters on
+// unseen data.
+const STOP_SLIPPAGE_BPS = 2000;
 
-const bpsMove = (next: bigint, prev: bigint): bigint =>
-  prev <= 0n ? 0n : ((next - prev) * BPS) / prev;
-
-// How much of SYMBOL to sell to realise SELL_TARGET of value at `close`.
-// Extracted from the onBatch body as a pure helper so the sleeve-trim math
-// is readable and testable in isolation; the formula is unchanged.
-// Returns 0n when the inputs cannot price a positive quantity, so the
-// caller sends no order instead of a zero-qty sell.
-const sellQtyForTarget = (
-  sym: HelloSymbol | undefined,
-  close: bigint,
-  quoteScale: number,
-): bigint => {
-  if (sym === undefined || close <= 0n) return 0n;
-  return (
-    (SELL_TARGET * 10n ** BigInt(sym.qty_scale + sym.price_scale)) /
-    (close * 10n ** BigInt(quoteScale))
-  );
-};
-
-// Scored bars seen (warm-up batches excluded), counted only on bars that
-// actually carry CBBTC.
-let barIndex = -1;
-// Peak equity (cash + position at latest close), for the catastrophic stop.
+// Bot state, all of it rebuilt from the fills the harness reports, so a
+// replay over the same bars always takes the same decisions.
 let peakEquity = 0n;
-// The close at the bar where the last sleeve order was sent.
-let refPrice: bigint | null = null;
-// Scored bar where the last order was sent.
-let lastSentBar = -1000;
-// Orders sent / fills seen, counted from the batches' fill reports.
-let sentCount = 0;
-let filledCount = 0;
-// Latched once the catastrophic stop fires: never trade again.
+let ladderFilled = 0;
+let gridFilled = 0;
+let lastBuyPrice: bigint | null = null;
+let lastSellPrice: bigint | null = null;
+// Quantity trimmed by the last grid sell, so the buy back can restore
+// the same quantity instead of a flat notional.
+let lastSellQty: bigint | null = null;
+// True once a grid trim has filled and the sleeve is waiting to be bought
+// back; false while the sleeve is held and waiting to be trimmed.
+let sleeveOut = false;
+// Bars since the last grid fill, used by the pace fallback.
+let barsSinceGrid = 0;
 let stopped = false;
+// Monotonic counter behind every client id, so no id is ever reused.
+let idCounter = 0;
+
+function nextId(prefix: string): string {
+  idCounter += 1;
+  return `${prefix}${idCounter}`;
+}
+
+function ceilDiv(a: bigint, b: bigint): bigint {
+  return (a + b - 1n) / b;
+}
+
+// Quantity of the symbol worth `notional` micro-USDC at `price`, rounded
+// up so the value at the close is at least the notional asked for.
+// value = qty * price * 10^quoteScale / 10^(qtyScale + priceScale), so
+// qty = notional * 10^(qtyScale + priceScale) / (price * 10^quoteScale).
+function qtyForNotional(state: BarsState, notional: bigint, price: bigint): bigint {
+  const sym = state.symbols.get(SYMBOL);
+  if (sym === undefined || price <= 0n) return 0n;
+  const numerator = notional * 10n ** BigInt(sym.qty_scale + sym.price_scale);
+  const denominator = price * 10n ** BigInt(state.hello.capital.quote_scale);
+  if (denominator <= 0n) return 0n;
+  return ceilDiv(numerator, denominator);
+}
+
+function buyOrder(notional: bigint, clientPrefix: string): OrderInput {
+  return {
+    side: "buy",
+    symbol: SYMBOL,
+    notional_quote_units: notional,
+    max_slippage_bps: SLIPPAGE_BPS,
+    client_id: nextId(clientPrefix),
+  };
+}
+
+function sellOrder(qty: bigint, clientPrefix: string): OrderInput {
+  return {
+    side: "sell",
+    symbol: SYMBOL,
+    qty,
+    max_slippage_bps: SLIPPAGE_BPS,
+    client_id: nextId(clientPrefix),
+  };
+}
 
 await runBars({
+  onHello(state) {
+    peakEquity = BigInt(state.hello.capital.quote_units);
+  },
+
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    // Fold in the fills of the orders decided on the previous batch.
+    // A fill is the only proof an order traded, so the trade counts, the
+    // last buy and sell prices, and the sleeve state all move here, never
+    // when an order is merely sent.
+    let gridFilledThisBatch = false;
     for (const fill of batch.fills) {
-      if (fill.status === 'filled') filledCount += 1;
+      if (fill.status !== "filled" || fill.symbol !== SYMBOL) continue;
+      const price = BigInt(fill.price);
+      if (fill.client_id.startsWith("lad")) {
+        ladderFilled += 1;
+        lastBuyPrice = price;
+      } else if (fill.client_id.startsWith("gs")) {
+        gridFilled += 1;
+        lastSellPrice = price;
+        lastSellQty = BigInt(fill.qty);
+        sleeveOut = true;
+        barsSinceGrid = 0;
+        gridFilledThisBatch = true;
+      } else if (fill.client_id.startsWith("gb")) {
+        gridFilled += 1;
+        lastBuyPrice = price;
+        sleeveOut = false;
+        barsSinceGrid = 0;
+        gridFilledThisBatch = true;
+      }
     }
-    if (state.warmingUp) return [];
-    const close = state.close(SYMBOL);
-    // Defensive guard: a missing or non-positive close carries no price
-    // signal, so skip the bar instead of trading on a stale refPrice.
-    if (close === null || close <= 0n) return [];
-    barIndex += 1;
 
-    if (stopped) return [];
-    if (peakEquity === 0n) peakEquity = state.equity;
+    // Catastrophic stop: update the peak first, then check the drawdown
+    // against it. Once stopped, nothing trades again this window.
     if (state.equity > peakEquity) peakEquity = state.equity;
-    const held = state.positions.get(SYMBOL);
-    const qty = held === undefined ? 0n : held.qty;
-
-    // Catastrophic stop: equity 15% below its peak. Sell everything once.
-    if (state.equity * 10_000n <= peakEquity * (10_000n - STOP_BPS)) {
-      stopped = true;
-      if (qty > 0n) {
-        sentCount += 1;
-        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
+    if (!stopped && peakEquity > 0n) {
+      const floor = (peakEquity * (BPS_DEN - STOP_DROP_BPS)) / BPS_DEN;
+      if (state.equity <= floor) {
+        stopped = true;
+        const held = state.positions.get(SYMBOL)?.qty ?? 0n;
+        if (held > 0n) {
+          return [
+            {
+              side: "sell",
+              symbol: SYMBOL,
+              qty: held,
+              max_slippage_bps: STOP_SLIPPAGE_BPS,
+              client_id: nextId("stop"),
+            },
+          ];
+        }
+        return [];
       }
+    }
+    if (stopped) return [];
+    if (state.warmingUp) return [];
+
+    // No fresh bar for the symbol this batch: decide nothing, because the
+    // latest close is stale and an order now could fill against a bar
+    // that never comes.
+    if (!batch.bars.some((bar) => bar.symbol === SYMBOL)) return [];
+    const close = state.close(SYMBOL);
+    if (close === null || close <= 0n) return [];
+
+    const heldQty = state.positions.get(SYMBOL)?.qty ?? 0n;
+
+    // Phase 1: ladder the core in, one 100 USDC buy per bar. The count
+    // moves only on fills, so a rejected buy is simply retried next bar.
+    if (ladderFilled < LADDER_BUYS) {
+      if (state.cash >= BUY_STEP) return [buyOrder(BUY_STEP, "lad")];
       return [];
     }
+    // Phase 2 done: 30 trades filled, hold the core to the end of the
+    // window. The catastrophic stop above still guards the hold.
+    if (ladderFilled + gridFilled >= MAX_TRADES) return [];
 
-    // Ladder phase: buy $100 a bar until the core is built.
-    if (barIndex < LADDER_BARS && sentCount < MAX_SENT && filledCount < TARGET_FILLED) {
-      if (state.cash >= SLICE) {
-        sentCount += 1;
-        lastSentBar = barIndex;
-        refPrice = close;
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
-      }
-      return [];
+    // Pace counter: grows on every bar with no grid fill, resets on one.
+    if (!gridFilledThisBatch) barsSinceGrid += 1;
+    const paceDue = barsSinceGrid >= FALLBACK_BARS;
+
+    if (!sleeveOut) {
+      // Sleeve held: trim when the close is 15 bps above the last buy
+      // price, or when the pace fallback fires.
+      const up =
+        lastBuyPrice !== null &&
+        close * BPS_DEN >= lastBuyPrice * (BPS_DEN + GRID_BPS);
+      if (!up && !paceDue) return [];
+      let qty = qtyForNotional(state, SELL_STEP, close);
+      if (qty > heldQty) qty = heldQty;
+      if (qty <= 0n) return [];
+      return [sellOrder(qty, "gs")];
     }
 
-    // Sleeve programme done: hold the core to the end of the window.
-    if (filledCount >= TARGET_FILLED || sentCount >= MAX_SENT) return [];
-
-    // Which way does the sleeve want to go? Cash in hand means the sleeve
-    // is out: buy it back on a dip. Fully invested means trim on a rise.
-    const wantBuy = state.cash >= SLICE;
-    let trigger = false;
-    if (refPrice !== null) {
-      const move = bpsMove(close, refPrice);
-      if (wantBuy && move <= -GRID_BPS) trigger = true;
-      if (!wantBuy && move >= GRID_BPS) trigger = true;
+    // Sleeve out: buy it back when the close is 15 bps below the last
+    // sell price, or when the pace fallback fires.
+    const down =
+      lastSellPrice !== null &&
+      close * BPS_DEN <= lastSellPrice * (BPS_DEN - GRID_BPS);
+    if (!down && !paceDue) return [];
+    // Buy back the same quantity that was trimmed, so the core stays
+    // whole: the buy back notional is what that quantity is worth at
+    // this close, floored at the 100 USDC minimum and capped at the
+    // cash on hand. Buying back a flat 100 USDC after every 102 USDC
+    // trim would let the position bleed about 2 USDC per round trip.
+    let buyNotional = BUY_STEP;
+    if (lastSellQty !== null && lastSellQty > 0n) {
+      buyNotional = state.value(SYMBOL, lastSellQty, close);
+      if (buyNotional < BUY_STEP) buyNotional = BUY_STEP;
     }
-
-    // Pace fallback: keep the trade count on schedule to bank TARGET_FILLED
-    // by PACE_BY, one forced trade whenever the gap since the last sent
-    // order reaches the even spacing for the trades still needed.
-    const remaining = TARGET_FILLED - filledCount;
-    const barsLeft = PACE_BY - barIndex;
-    let force = false;
-    if (remaining > 0) {
-      if (barsLeft <= 0) {
-        force = true;
-      } else {
-        const interval = Math.max(4, Math.floor(barsLeft / remaining));
-        if (barIndex - lastSentBar >= interval) force = true;
-      }
-    }
-    if (!trigger && !force) return [];
-
-    lastSentBar = barIndex;
-    refPrice = close;
-    sentCount += 1;
-    if (wantBuy) {
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
-    }
-    // Trim ~$100.50 of the position; sell it all if that is all that is left.
+    if (buyNotional > state.cash) buyNotional = state.cash;
+    if (buyNotional >= BUY_STEP) return [buyOrder(buyNotional, "gb")];
+    // Cash came up short after a trim fill (a fill that landed below the
+    // close it was decided on). Trim one more sleeve-sized slice first so
+    // the buy back can be funded next bar; the sleeve stays out.
+    let qty = qtyForNotional(state, SELL_STEP, close);
+    if (qty > heldQty) qty = heldQty;
     if (qty <= 0n) return [];
-    const posValue = state.value(SYMBOL, qty, close);
-    if (posValue <= SELL_TARGET) {
-      return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
-    }
-    const sym = state.symbols.get(SYMBOL);
-    const sellQty = sellQtyForTarget(sym, close, state.hello.capital.quote_scale);
-    if (sellQty <= 0n) return [];
-    return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
+    return [sellOrder(qty, "gs")];
   },
 });
